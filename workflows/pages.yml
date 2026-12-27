@@ -1,0 +1,81 @@
+name: Opening Five
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '*/5 0-6,15-23 * * *'
+    - cron: '50 7-14 * * *'
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: opening-five
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment:
+      name: github-pages
+      url: ${{ steps.release.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/configure-pages@v5
+      - name: Read the history branch
+        run: |
+          git ls-remote --heads origin refs/heads/opening-five-data > "$RUNNER_TEMP/ref"
+          if [ -s "$RUNNER_TEMP/ref" ]; then
+            git fetch --depth=1 origin refs/heads/opening-five-data
+            git worktree add --detach "$RUNNER_TEMP/history" FETCH_HEAD
+            cp "$RUNNER_TEMP/history/archive.json" archive.json
+          else
+            git worktree add --orphan -b opening-five-data "$RUNNER_TEMP/history"
+            echo '{"games":{},"locks":{},"triples":{}}' > archive.json
+          fi
+      - name: Check games and capture pre-tip forecasts
+        id: collect
+        run: |
+          python3 -m pip install --quiet 'lxml>=5,<7'
+          python3 prepare.py
+          python3 update.py
+          if [ -f feed.json ]; then
+            node capture.cjs
+            echo "ready=yes" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" != schedule ]; then
+            echo "ready=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Import results and preserve the archive
+        if: steps.collect.outputs.ready == 'yes'
+        run: |
+          python3 history.py
+          cp archive.json "$RUNNER_TEMP/history/archive.json"
+          (
+            cd "$RUNNER_TEMP/history"
+            git config user.name "Opening Five"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- archive.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Record opening forecasts and outcomes"
+              git push origin HEAD:refs/heads/opening-five-data
+            fi
+          )
+          mkdir public
+          cp index.html archive.json public/
+          if [ -f feed.json ]; then cp feed.json public/; fi
+      - if: steps.collect.outputs.ready == 'yes'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+      - id: release
+        if: steps.collect.outputs.ready == 'yes'
+        uses: actions/deploy-pages@v4
+
+      - name: Check published mobile site
+        if: github.event_name == 'workflow_dispatch' && steps.collect.outputs.ready == 'yes'
+        env:
+          PUBLIC_URL: ${{ steps.release.outputs.page_url }}
+        run: |
+          python3 -m pip install --quiet playwright
+          python3 deploy_check.py
